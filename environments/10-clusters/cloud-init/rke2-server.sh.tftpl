@@ -1,0 +1,122 @@
+#!/bin/bash
+# Cloud-init for a downstream RKE2 SERVER node. Installs RKE2 in server mode
+# with cni: none + cloud-provider=external, then registers the fresh cluster
+# with Rancher as an imported cluster (creates a cluster stub via Rancher API
+# and applies the returned import manifest locally).
+set -euo pipefail
+
+exec > >(tee -a /var/log/rke2-server-init.log) 2>&1
+echo "==> $(date -Is) starting rke2-server cloud-init (${node_hostname})"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y curl ca-certificates jq iptables conntrack
+
+hostnamectl set-hostname ${node_hostname}
+
+################################################################################
+# Azure cloud config for cloud-provider-azure. The CCM Deployment mounts
+# /etc/kubernetes as a hostPath and reads azure.json from there. We use
+# managed-identity auth (each VM has a system-assigned identity + Contributor
+# on the RG), so no secret material is written to this file.
+################################################################################
+mkdir -p /etc/kubernetes
+cat > /etc/kubernetes/azure.json <<EOF
+{
+  "cloud": "AzurePublicCloud",
+  "tenantId": "${tenant_id}",
+  "subscriptionId": "${subscription_id}",
+  "resourceGroup": "${resource_group}",
+  "location": "${azure_location}",
+  "useManagedIdentityExtension": true,
+  "useInstanceMetadata": true,
+  "vmType": "standard",
+  "loadBalancerSku": "standard",
+  "excludeMasterFromStandardLB": false,
+  "securityGroupName": "${cluster_nsg}",
+  "cloudProviderBackoff": true,
+  "cloudProviderBackoffMode": "v2",
+  "cloudProviderBackoffRetries": 6,
+  "cloudProviderRateLimit": true
+}
+EOF
+chmod 644 /etc/kubernetes/azure.json
+
+################################################################################
+# RKE2 server config
+################################################################################
+mkdir -p /etc/rancher/rke2
+cat > /etc/rancher/rke2/config.yaml <<EOF
+token: "${rke2_token}"
+write-kubeconfig-mode: "0644"
+cni: none
+cluster-cidr: "${cluster_cidr}"
+service-cidr: "${service_cidr}"
+cluster-dns: "${cluster_dns}"
+cloud-provider-name: external
+disable:
+  - rke2-ingress-nginx
+tls-san:
+  - ${node_hostname}
+EOF
+
+curl -sfL https://get.rke2.io | INSTALL_RKE2_VERSION=${rke2_version} sh -
+systemctl enable --now rke2-server.service
+
+export KUBECONFIG=/etc/rancher/rke2/rke2.yaml
+export PATH=/var/lib/rancher/rke2/bin:$PATH
+ln -sf /var/lib/rancher/rke2/bin/kubectl /usr/local/bin/kubectl
+
+echo "==> waiting for RKE2 API server to serve (node will be NotReady until CNI installs)"
+until kubectl get --raw='/healthz' >/dev/null 2>&1; do
+  sleep 5
+done
+echo "RKE2 API is up. Node status:"
+kubectl get nodes
+
+################################################################################
+# Register cluster with Rancher as an imported cluster.
+# 1) POST /v3/cluster to create the stub (returns cluster ID)
+# 2) POST /v3/clusterregistrationtoken with clusterId
+# 3) Apply the returned manifestUrl inside the RKE2 cluster
+################################################################################
+echo "==> registering cluster '${cluster_name}' with Rancher"
+
+# Idempotent: if a cluster with this name already exists, reuse its ID.
+CLUSTER_ID=$(curl -sS -H "Authorization: Bearer ${rancher_token}" \
+  "${rancher_url}/v3/cluster?name=${cluster_name}" \
+  | jq -r '.data[0].id // ""')
+
+if [ -z "$CLUSTER_ID" ] || [ "$CLUSTER_ID" = "null" ]; then
+  CREATE_RESP=$(curl -sS -H "Authorization: Bearer ${rancher_token}" \
+    -H 'Content-Type: application/json' \
+    -X POST -d '{"type":"cluster","name":"${cluster_name}"}' \
+    "${rancher_url}/v3/cluster")
+  CLUSTER_ID=$(echo "$CREATE_RESP" | jq -r '.id')
+  echo "Created cluster stub: $CLUSTER_ID"
+fi
+
+# Rancher 2.14 returns manifestUrl/nodeCommand as empty strings, so we
+# construct the manifest URL ourselves from the token + cluster ID.
+# Format: <rancher-url>/v3/import/<token>_<cluster-id>.yaml
+IMPORT_TOKEN=$(curl -sS -H "Authorization: Bearer ${rancher_token}" \
+  "${rancher_url}/v3/clusterregistrationtoken?clusterId=$CLUSTER_ID" \
+  | jq -r '.data[0].token // ""')
+
+if [ -z "$IMPORT_TOKEN" ] || [ "$IMPORT_TOKEN" = "null" ]; then
+  TOKEN_RESP=$(curl -sS -H "Authorization: Bearer ${rancher_token}" \
+    -H 'Content-Type: application/json' \
+    -X POST -d "{\"type\":\"clusterRegistrationToken\",\"clusterId\":\"$CLUSTER_ID\"}" \
+    "${rancher_url}/v3/clusterregistrationtoken")
+  IMPORT_TOKEN=$(echo "$TOKEN_RESP" | jq -r '.token')
+fi
+MANIFEST_URL="${rancher_url}/v3/import/$${IMPORT_TOKEN}_$${CLUSTER_ID}.yaml"
+echo "Manifest URL: $MANIFEST_URL"
+
+echo "==> applying Rancher import manifest to the local RKE2 cluster"
+until curl -sSfk "$MANIFEST_URL" | kubectl apply -f -; do
+  echo "manifest apply failed, retrying in 10s..."
+  sleep 10
+done
+
+echo "==> $(date -Is) rke2-server cloud-init complete"

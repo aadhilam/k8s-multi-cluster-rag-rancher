@@ -1,0 +1,76 @@
+#!/bin/bash
+# Cloud-init for a downstream RKE2 AGENT node. Joins the existing server
+# via its private IP using the shared join token. Applies node-label /
+# node-taint (used by the GPU worker).
+set -euo pipefail
+
+exec > >(tee -a /var/log/rke2-agent-init.log) 2>&1
+echo "==> $(date -Is) starting rke2-agent cloud-init (${node_hostname})"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y curl ca-certificates jq iptables conntrack
+
+hostnamectl set-hostname ${node_hostname}
+
+mkdir -p /etc/rancher/rke2
+cat > /etc/rancher/rke2/config.yaml <<EOF
+token: "${rke2_token}"
+server: "https://${server_ip}:9345"
+cloud-provider-name: external
+EOF
+
+# Optional label / taint (used by GPU node).
+%{ if node_labels != "" ~}
+echo "node-label:" >> /etc/rancher/rke2/config.yaml
+%{ for pair in split(",", node_labels) ~}
+echo "  - \"${pair}\"" >> /etc/rancher/rke2/config.yaml
+%{ endfor ~}
+%{ endif ~}
+%{ if node_taints != "" ~}
+echo "node-taint:" >> /etc/rancher/rke2/config.yaml
+%{ for pair in split(",", node_taints) ~}
+echo "  - \"${pair}\"" >> /etc/rancher/rke2/config.yaml
+%{ endfor ~}
+%{ endif ~}
+
+echo "==> waiting for server RKE2 API to accept connections on port 9345"
+until curl -sfk "https://${server_ip}:9345/ping" >/dev/null 2>&1 \
+     || curl -sfk "https://${server_ip}:9345" >/dev/null 2>&1 \
+     || nc -z ${server_ip} 9345 2>/dev/null; do
+  sleep 10
+done
+
+curl -sfL https://get.rke2.io | INSTALL_RKE2_VERSION=${rke2_version} INSTALL_RKE2_TYPE="agent" sh -
+systemctl enable --now rke2-agent.service
+
+%{ if is_gpu ~}
+################################################################################
+# GPU node: register the "nvidia" OCI runtime handler in RKE2's containerd.
+# RKE2 ignores /etc/containerd/config.toml (which the NVIDIA container
+# toolkit writes to) — it uses its own template at
+# /var/lib/rancher/rke2/agent/etc/containerd/config.toml.tmpl. We wait for
+# RKE2 to generate its default config, promote it to a .tmpl, and append the
+# nvidia runtime block. Restart so the change is picked up.
+################################################################################
+echo "==> waiting for RKE2 to generate initial containerd config"
+until [ -f /var/lib/rancher/rke2/agent/etc/containerd/config.toml ]; do
+  sleep 5
+done
+
+if [ ! -f /var/lib/rancher/rke2/agent/etc/containerd/config.toml.tmpl ]; then
+  cp /var/lib/rancher/rke2/agent/etc/containerd/config.toml \
+     /var/lib/rancher/rke2/agent/etc/containerd/config.toml.tmpl
+  cat >> /var/lib/rancher/rke2/agent/etc/containerd/config.toml.tmpl <<'TOML'
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia]
+  runtime_type = "io.containerd.runc.v2"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia.options]
+    BinaryName = "/usr/local/nvidia/toolkit/nvidia-container-runtime"
+TOML
+  echo "==> restarting rke2-agent so containerd picks up nvidia runtime"
+  systemctl restart rke2-agent
+fi
+%{ endif ~}
+
+echo "==> $(date -Is) rke2-agent cloud-init complete"

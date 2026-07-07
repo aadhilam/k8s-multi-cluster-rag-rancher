@@ -1,0 +1,91 @@
+#!/bin/bash
+# Cloud-init for the Rancher management VM.
+# Installs a single-node RKE2 cluster, then Helm-installs cert-manager and
+# Rancher with a Let's Encrypt certificate on the sslip.io hostname.
+set -euo pipefail
+
+exec > >(tee -a /var/log/rancher-init.log) 2>&1
+echo "==> $(date -Is) starting rancher-server cloud-init"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y curl ca-certificates jq
+
+################################################################################
+# RKE2 single-node install
+################################################################################
+mkdir -p /etc/rancher/rke2
+cat > /etc/rancher/rke2/config.yaml <<'EOF'
+write-kubeconfig-mode: "0644"
+disable:
+  - rke2-ingress-nginx
+tls-san:
+  - ${rancher_hostname}
+EOF
+
+curl -sfL https://get.rke2.io | INSTALL_RKE2_VERSION=${rke2_version} sh -
+systemctl enable --now rke2-server.service
+
+export KUBECONFIG=/etc/rancher/rke2/rke2.yaml
+export PATH=/var/lib/rancher/rke2/bin:$PATH
+ln -sf /var/lib/rancher/rke2/bin/kubectl /usr/local/bin/kubectl
+
+echo "==> waiting for RKE2 node to be Ready"
+until kubectl get nodes 2>/dev/null | awk 'NR>1 {print $2}' | grep -q '^Ready$'; do
+  sleep 5
+done
+kubectl get nodes
+
+################################################################################
+# Helm + ingress-nginx (Rancher requires an ingress controller)
+################################################################################
+curl -fsSL -o /tmp/get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
+bash /tmp/get_helm.sh
+
+helm repo add jetstack https://charts.jetstack.io
+helm repo add rancher-stable https://releases.rancher.com/server-charts/stable
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+helm repo update
+
+echo "==> installing ingress-nginx"
+kubectl create namespace ingress-nginx --dry-run=client -o yaml | kubectl apply -f -
+helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+  --namespace ingress-nginx \
+  --set controller.service.type=NodePort \
+  --set controller.hostPort.enabled=true \
+  --set controller.hostPort.ports.http=80 \
+  --set controller.hostPort.ports.https=443 \
+  --set controller.watchIngressWithoutClass=true \
+  --wait --timeout 10m
+
+################################################################################
+# cert-manager (required by Rancher for LE cert issuance)
+################################################################################
+echo "==> installing cert-manager ${cert_manager_version}"
+helm upgrade --install cert-manager jetstack/cert-manager \
+  --namespace cert-manager --create-namespace \
+  --version ${cert_manager_version} \
+  --set installCRDs=true \
+  --wait --timeout 10m
+
+################################################################################
+# Rancher
+################################################################################
+echo "==> installing Rancher ${rancher_version} at https://${rancher_hostname}"
+kubectl create namespace cattle-system --dry-run=client -o yaml | kubectl apply -f -
+
+helm upgrade --install rancher rancher-stable/rancher \
+  --namespace cattle-system \
+  --version ${rancher_version} \
+  --set hostname=${rancher_hostname} \
+  --set bootstrapPassword='${bootstrap_password}' \
+  --set ingress.tls.source=letsEncrypt \
+  --set letsEncrypt.email=${letsencrypt_email} \
+  --set letsEncrypt.ingress.class=nginx \
+  --set replicas=1 \
+  --wait --timeout 15m
+
+echo "==> waiting for Rancher deployment rollout"
+kubectl -n cattle-system rollout status deploy/rancher --timeout=15m
+
+echo "==> $(date -Is) rancher-server cloud-init complete"
