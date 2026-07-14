@@ -5,14 +5,12 @@ the README.
 
 ## What this repo is
 
-A Rancher + RKE2 port of the AKS-based `k8s-multi-cluster-rag` demo. Same
-3-cluster RAG topology (gateway / inference / embedding across 3 Azure
-regions with full-mesh VNet peering, Calico Cloud/Enterprise for network
-policy + cluster-mesh federation, Ollama + qdrant + vLLM for the RAG
-pipeline), but the K8s distribution is RKE2 provisioned by Terraform +
-cloud-init and managed by a self-hosted Rancher server, replacing AKS.
-
-Reference (AKS) repo: https://github.com/aadhilam/k8s-multi-cluster-rag
+A Rancher + RKE2 multi-cluster RAG demo. A 3-cluster RAG topology
+(gateway / inference / embedding across 3 Azure regions with full-mesh
+VNet peering, Calico Cloud/Enterprise for network policy + cluster-mesh
+federation, Ollama + qdrant + vLLM for the RAG pipeline). The K8s
+distribution is RKE2 provisioned by Terraform + cloud-init and managed by
+a self-hosted Rancher server.
 
 ## Current state (as of session 3, 2026-07-13)
 
@@ -223,8 +221,8 @@ az vm run-command invoke -g calico-clusters -n gateway-01 \
   `install-calico-{oss,cloud,enterprise}.sh`, `install-cloud-provider-azure.sh`,
   `install-azure-disk-csi.sh`, `install-nvidia-device-plugin.sh`,
   `cluster-mesh.sh`, `check-apiserver.sh`, `check-cc-license.sh`.
-- `rag-setup/` — Ollama-based RAG manifests (verbatim from AKS repo).
-- `rag-setup-vllm/` — vLLM-based RAG manifests (verbatim from AKS repo).
+- `rag-setup/` — Ollama-based RAG manifests.
+- `rag-setup-vllm/` — vLLM-based RAG manifests.
 - `Makefile` — orchestrates the whole pipeline. `make help` lists targets.
 
 ## Don't-repeat-the-mistake rules
@@ -318,8 +316,8 @@ page. The `/api/rag/query` path was silently 502 the whole time.
 
 17. **Cluster-mesh federation needs the right server URL, CRD group,
     and skip-flags.** Three sub-issues:
-    - `scripts/cluster-mesh.sh` was verbatim from the AKS/Calico
-      Enterprise repo — it created `RemoteClusterConfiguration` under
+    - `scripts/cluster-mesh.sh` was originally written for Calico
+      Enterprise — it created `RemoteClusterConfiguration` under
       `projectcalico.org/v3` (Enterprise API served by calico-apiserver).
       Calico Cloud only serves it at `crd.projectcalico.org/v1`. Fixed:
       manifest uses `crd.projectcalico.org/v1`, which works on both
