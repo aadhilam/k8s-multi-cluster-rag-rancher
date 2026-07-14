@@ -14,30 +14,61 @@ cloud-init and managed by a self-hosted Rancher server, replacing AKS.
 
 Reference (AKS) repo: https://github.com/aadhilam/k8s-multi-cluster-rag
 
-## Current state (as of the initial commit `7165b7a`)
+## Current state (as of session 3, 2026-07-13)
 
-**Verified end-to-end during the session that built this repo:**
+**✅ CLEAN-APPLY VERIFIED (session 3, 2026-07-13).** The priority task
+below is DONE. From a cold Azure sub (only `tfstate-rg` + empty state
+blobs present), a single `make all && make rag-apply` ran to completion
+with zero manual intervention, and the federation smoke test passed:
 
-- `make setup-backend infra rancher-ready` — Rancher VM boots, Let's
-  Encrypt cert issues, `/ping` returns pong, API token exchange works.
-- `make clusters` — 3 RKE2 clusters + 10 VMs come up, each server hits
-  the Rancher v3 API to register its cluster as imported.
-- Direct kubeconfigs via SSH tunnel through the Rancher VM (see "How to
-  talk to running clusters" below).
-- `make install-cc check-cc mesh rag-apply` — full pipeline; the RAG
-  frontend was reachable, `RemoteClusterConfiguration` × 6 was present
-  across the 3 clusters, GPU node advertised `nvidia.com/gpu: 1`.
+```
+curl -X POST http://<frontend_lb_ip>/api/rag/query \
+  -d '{"question":"What is Kubernetes?"}'
+→ HTTP 200 in 2.6s, JSON with real .answer AND 3 populated .sources
+  (source_count=3, embedding_dims=768)
+```
 
-**NOT verified from a clean apply.** The end-to-end run above required
-several *manual runtime patches* (kubectl `spec.providerID`, RKE2
-containerd nvidia runtime block, CCM `nodeSelector`, `/etc/kubernetes/azure.json`,
-Rancher `server-url` + `agent-tls-mode`, deployments patched to
-`emptyDir`, VM+NSG changes via `az`, etc.). Those patches have all been
-folded into the codebase — but the codified pipeline has NOT been tested
-from a fresh `terraform apply`. **The main task tomorrow is to verify
-that clean-apply works end-to-end without manual intervention.**
+Every one of the 18 codified gotchas held on the first try:
+- All 10 nodes across 3 regions came up `Ready` with no manual untainting
+  (gotcha #1 / #2 — VM-name = node-name fix works).
+- All RAG PVCs `Bound`, none Pending (gotcha #1 CSI-attach fix works).
+  The runtime `emptyDir` patch from earlier sessions was NOT needed.
+- `check-cc` reported `License checks passed.` truthfully — the fixed
+  fail-loudly version (gotcha #14) + Rancher webhook patch (#16) held.
+- Federated `rag-agent` Service (in the `inference` ns on gateway-cluster)
+  resolved to the real inference-cluster rag-agent pod IP via Calico
+  Cloud's federatedservices controller (gotchas #16–#18).
 
-## Priority task: verify clean-apply pipeline
+The clean-apply itself was ~45–60 min end to end. The pipeline can now
+be considered production-ready for this topology.
+
+**Verified end-to-end during session 2 (superseded by session 3):**
+cross-cluster RAG queries return HTTP 200 with real answers + source
+retrieval. Federated `rag-agent` Service on gateway-cluster resolves to
+inference-cluster pod IPs via Calico Cloud's federatedservices controller.
+
+**Correction to session-1 claim:** the previous "verified end-to-end"
+was misleading — the RAG *frontend landing page* returned 200 but the
+`/api/rag/query` path was silently 502 (federation never worked because
+`install-cc` never actually finished — `check-cc` was falsely reporting
+success, see gotcha #14 below). RCCs being present ≠ federation working.
+
+**Clean-apply caveat (RESOLVED in session 3 — see above).** Session-2
+fixes were applied incrementally during rescue, not by a from-scratch
+`make all` run, so a truly clean apply was still unverified at the end
+of session 2. Session 3 ran exactly that from a cold sub and it passed.
+
+**Sandbox note:** the previous agent (Claude Code) could not run
+`az group delete` or `terraform destroy` directly — those had to be
+invoked by the user with a `!<cmd>` prefix. Same limits apply going
+forward. Everything else (terraform apply/init/plan, `az vm run-command`,
+kubectl, helm, curl) works fine.
+
+## Priority task: verify clean-apply pipeline  ✅ DONE (session 3, 2026-07-13)
+
+This was the session-1/2 open item; session 3 completed it successfully
+(see "Current state" above). Kept here as the canonical reference for the
+exact from-scratch sequence — it is what session 3 ran and verified.
 
 Assuming Azure is empty and `.env` is populated with
 `LETSENCRYPT_EMAIL`, `RANCHER_BOOTSTRAP_PASSWORD`, `CALICO_CLOUD_KEY`:
@@ -47,12 +78,34 @@ make setup-backend
 make infra                  # ~15 min (Rancher VM + LE issuance)
 make rancher-ready          # ~5–15 min polling
 make clusters               # ~15 min (10 VMs across 3 regions)
+make bootstrap-cluster      # NEW: installs Calico OSS + CCM on server VMs
+                            # directly via `az vm run-command` — breaks the
+                            # CNI/CCM/import deadlock (gotcha #11)
 make kubeconfigs
 make install-azure-addons   # cloud-provider-azure + Disk CSI + GPU op
 make install-calico check-api install-cc check-cc
 make mesh
 make rag-apply
 ```
+
+Or just `make all && make rag-apply`. `make all` chains everything
+through `mesh` (with the new `bootstrap-cluster` step inserted between
+`clusters` and `kubeconfigs`).
+
+**Smoke test that actually proves federation works** (previous session's
+`curl http://<pip>/` was the wrong test — it hit the frontend, not the
+RAG backend):
+
+```
+FRONTEND_IP=$(KUBECONFIG=./kubeconfigs/gateway-cluster.yaml \
+  kubectl -n gateway get svc frontend -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+curl -sS -X POST http://$FRONTEND_IP/api/rag/query \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"What is Kubernetes?"}'
+```
+
+Expect JSON with `.answer` and `.sources` fields. A 502 here means
+federation is broken — see gotchas #16–#18.
 
 At each step, verify against README §"Rancher + RKE2 + Azure integration
 gotchas" — those are the 10 things that broke last time. If any of them
@@ -177,7 +230,8 @@ az vm run-command invoke -g calico-clusters -n gateway-01 \
 ## Don't-repeat-the-mistake rules
 
 See README §"Rancher + RKE2 + Azure integration gotchas" for the full
-list of 10 with pointers to where each is handled in code. Short version:
+list of 10 (found during session 1) with pointers to where each is
+handled in code. Short version of session-1 rules:
 
 1. Never pin an `-rke2r2` (or later `-rN`) RKE2 release — Prime-only,
    404 on the public checksum. Use `-rke2r1`.
@@ -195,6 +249,100 @@ list of 10 with pointers to where each is handled in code. Short version:
 7. cloud-provider-azure Helm chart's default `nodeSelector` uses the
    empty string as label value; RKE2 uses `"true"`. Post-install patch
    is baked into `install-cloud-provider-azure.sh`.
+
+## Session-2 gotchas (discovered 2026-07-08, all codified)
+
+The original session missed these because it never actually tested a RAG
+query end-to-end — `curl http://<pip>/` only hits the frontend landing
+page. The `/api/rag/query` path was silently 502 the whole time.
+
+11. **CNI/CCM/import deadlock.** RKE2 is configured with `cni: none` +
+    `cloud-provider-name: external`, so nodes come up NotReady AND
+    tainted `node.cloudprovider.kubernetes.io/uninitialized`. Both block
+    `cattle-cluster-agent` from scheduling, so imported clusters never
+    reach `state=active` in Rancher, so `fetch-kubeconfigs.sh` (which
+    polls for active) hangs forever. `make all`'s original order
+    (`clusters → kubeconfigs → install-azure-addons → install-calico`)
+    can't self-bootstrap. Fix: new `scripts/bootstrap-cluster.sh` +
+    Makefile target `bootstrap-cluster` inserted between `clusters` and
+    `kubeconfigs`. It uses `az vm run-command invoke` on each cluster's
+    server VM to install Calico OSS + cloud-provider-azure using the
+    local `/etc/rancher/rke2/rke2.yaml`, so the cluster can reach
+    `active` without an external kubeconfig.
+
+12. **`az vm run-command` runs under dash, not bash.** `set -o pipefail`
+    fails on line 1 with "Illegal option" and the entire remote script
+    silently exits, but `az` still returns 0. Fix: wrap the actual work
+    in `bash <<'BASH_EOF' ... BASH_EOF` inside the remote script, and
+    emit an explicit `BOOTSTRAP_OK` marker at the end so the caller can
+    grep for it (`az vm run-command` exit code is useless).
+    See `scripts/bootstrap-cluster.sh`.
+
+13. **Makefile `include .env` bakes values at parse time.** Targets
+    later in `make all` see the OLD `RANCHER_URL` / `RANCHER_TOKEN`
+    even after `rancher-ready` rewrites `.env`. This causes `clusters`
+    to bake the *previous run's* Rancher URL into cloud-init → downstream
+    VMs try to register with a dead Rancher → imports never happen.
+    Fix: `clusters` and `kubeconfigs` targets re-source `.env` at recipe
+    time via `set -a; . ./.env; set +a`.
+
+14. **`check-cc` silently reported success on failure.** The target ran
+    three `check-cc-license.sh` children in parallel then `wait` (no
+    args), which returns 0 regardless of child exit, then unconditionally
+    printed "License checks passed." This masked the CC install failing
+    on all 3 clusters (gotcha #16). Fix: capture per-child PID, per-PID
+    wait, aggregate failure, exit non-zero if any child failed.
+
+15. **`azuredisk-csi-driver` chart doesn't ship a StorageClass.** The
+    old script assumed the chart created `managed-csi` and just added
+    the default-class annotation, but `managed-csi` never existed →
+    script exited 1. Fix: bundle `scripts/manifests/managed-csi.yaml`
+    (StandardSSD_LRS, matches AKS default so RAG PVCs work unchanged)
+    and `kubectl apply` it explicitly.
+
+16. **Rancher's admission webhook denies Calico Cloud installer's SSA
+    calls that touch `pod-security.kubernetes.io/enforce`.** The
+    calico-cloud operator's in-cluster kubectl (running as SA
+    `calico-cloud:calico-cloud`) hits
+    `rancher.cattle.io.namespaces.namespaces` with an SSA claim on
+    that PSA label, and Rancher blocks non-admin SAs from setting PSA
+    levels — returns 401 "Unauthorized." Installer retries every ~7
+    min, never converges, `check-cc` (if fixed per #14) fails.
+    Symptom in operator log: `error: You must be logged in to the
+    server (admission webhook "rancher.cattle.io.namespaces" denied
+    the request: Unauthorized)`. Fix: new
+    `scripts/patch-rancher-webhook.sh` adds tigera-* / calico-*
+    namespaces to the webhook's `namespaceSelector.NotIn` exemption
+    list. Wired into `Makefile` `install-cc` target BEFORE
+    `install-calico-cloud.sh` runs on each cluster.
+
+17. **Cluster-mesh federation needs the right server URL, CRD group,
+    and skip-flags.** Three sub-issues:
+    - `scripts/cluster-mesh.sh` was verbatim from the AKS/Calico
+      Enterprise repo — it created `RemoteClusterConfiguration` under
+      `projectcalico.org/v3` (Enterprise API served by calico-apiserver).
+      Calico Cloud only serves it at `crd.projectcalico.org/v1`. Fixed:
+      manifest uses `crd.projectcalico.org/v1`, which works on both
+      Cloud and Enterprise.
+    - The script extracts the federation server URL from the
+      Rancher-proxied kubeconfig (`https://rancher.../k8s/clusters/<id>`).
+      That URL rejects downstream SA tokens as `system:unauthenticated`.
+      Overrides needed: `FEDERATION_SERVER_<name>=https://<private-ip>:6443`
+      (server VM private IPs, reachable via VNet mesh peering),
+      `FEDERATION_INSECURE_SKIP_TLS=true` (RKE2 self-signed cert),
+      `SKIP_LOCAL_TEST=true` (our machine can't reach the private IPs
+      directly). All wired into the `Makefile` `mesh` target.
+
+18. **Server VM private IPs are dynamic — don't hardcode them.** Any
+    time a cluster server VM gets recreated (e.g., Terraform detects
+    a cloud-init template diff), Azure may allocate a NEW private IP
+    (agent VMs I saw claim IPs .4/.5/.6 in overlapping ways). The
+    original Makefile mesh target hardcoded `10.20.1.4` for
+    `inference-01`, but after one recreate that VM was on `10.20.1.5`
+    → federation controller couldn't reach the API server → federation
+    silently broken (RAG queries 502). Fix: mesh target now uses
+    `$$(az vm show -g calico-clusters -n <vm-name> -d --query privateIps -o tsv)`
+    inline at recipe execution to always resolve current IPs.
 
 ## Things left as-is (intentional)
 
