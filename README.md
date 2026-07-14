@@ -182,10 +182,9 @@ rag-setup-vllm/                  RAG manifests (vLLM/llm-d) – unchanged
   state through the Azure Storage backend and `10-clusters` reads
   `00-infra` outputs via `data "terraform_remote_state"`.
 
-## Rancher + RKE2 + Azure integration gotchas (all handled in this repo)
+## Rancher + RKE2 + Azure integration 
 
-These are all landmines we stepped on while porting the AKS demo. They're
-codified in the Terraform / scripts, but worth knowing when reading the code
+They're codified in the Terraform / scripts, but worth knowing when reading the code
 or debugging a variation:
 
 1. **Azure VM name must equal K8s node name.** cloud-provider-azure and the
