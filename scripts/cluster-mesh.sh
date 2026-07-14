@@ -227,9 +227,12 @@ subjects:
   namespace: calico-system
 EOF
 
-      # Create RemoteClusterConfiguration manifest
+      # Create RemoteClusterConfiguration manifest. Calico Cloud serves this
+      # resource under `crd.projectcalico.org/v1`; Calico Enterprise also serves
+      # it under `projectcalico.org/v3` via the calico-apiserver. We use the v1
+      # form so this works on both.
       cat <<EOF > "$remote_folder/remote-cluster-$remote_cluster-config.yaml"
-apiVersion: projectcalico.org/v3
+apiVersion: crd.projectcalico.org/v1
 kind: RemoteClusterConfiguration
 metadata:
   name: $remote_cluster

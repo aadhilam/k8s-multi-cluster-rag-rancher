@@ -22,7 +22,8 @@ endif
 
 SHELL := /bin/bash
 
-.PHONY: all all-ce help setup-backend infra rancher-ready clusters kubeconfigs \
+.PHONY: all all-ce help setup-backend infra rancher-ready clusters bootstrap-cluster \
+        kubeconfigs \
         install-azure-addons install-cloud-provider-azure install-azure-disk-csi \
         install-nvidia-gpu install-calico check-api install-cc check-cc install-ce \
         check-ce mesh clean destroy nuke-rg \
@@ -38,9 +39,9 @@ help: ## Show this help message
 	@echo 'Targets:'
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-28s\033[0m %s\n", $$1, $$2}'
 
-all: setup-backend infra rancher-ready clusters kubeconfigs install-azure-addons install-calico check-api install-cc check-cc mesh ## Full Calico Cloud pipeline
+all: setup-backend infra rancher-ready clusters bootstrap-cluster kubeconfigs install-azure-addons install-calico check-api install-cc check-cc mesh ## Full Calico Cloud pipeline
 
-all-ce: setup-backend infra rancher-ready clusters kubeconfigs install-azure-addons install-ce check-api check-ce mesh ## Full Calico Enterprise pipeline
+all-ce: setup-backend infra rancher-ready clusters bootstrap-cluster kubeconfigs install-azure-addons install-ce check-api check-ce mesh ## Full Calico Enterprise pipeline
 
 ################################################################################
 # Terraform backend + infra + clusters
@@ -67,22 +68,35 @@ rancher-ready: ## Poll Rancher, exchange bootstrap password for API token
 	./scripts/wait-for-rancher.sh "$$RANCHER_URL" "$(RANCHER_BOOTSTRAP_PASSWORD)" .env
 
 clusters: ## Create the 3 downstream RKE2 clusters in Rancher + provision Azure VMs
-	@if [ -z "$(RANCHER_URL)" ] || [ -z "$(RANCHER_TOKEN)" ]; then \
+	@# Re-source .env at recipe time so RANCHER_URL / RANCHER_TOKEN written by
+	@# `rancher-ready` earlier in the same `make all` invocation are picked up.
+	@# (The Makefile-level `include .env` bakes values in at parse time; they
+	@# don't refresh when .env is rewritten mid-run.)
+	@set -a; . ./.env; set +a; \
+	if [ -z "$$RANCHER_URL" ] || [ -z "$$RANCHER_TOKEN" ]; then \
 	    echo "RANCHER_URL and RANCHER_TOKEN must be set (run 'make rancher-ready' first)"; exit 1; \
-	fi
-	@echo "==> Applying $(CLUSTERS_DIR)..."
-	@if [ -z "$$ARM_SUBSCRIPTION_ID" ]; then export ARM_SUBSCRIPTION_ID=$$(az account show --query id -o tsv); fi; \
+	fi; \
+	echo "==> Applying $(CLUSTERS_DIR)..."; \
+	if [ -z "$$ARM_SUBSCRIPTION_ID" ]; then export ARM_SUBSCRIPTION_ID=$$(az account show --query id -o tsv); fi; \
 	cd $(CLUSTERS_DIR) && terraform init && terraform apply -auto-approve \
-	  -var "rancher_url=$(RANCHER_URL)" \
-	  -var "rancher_token=$(RANCHER_TOKEN)"
+	  -var "rancher_url=$$RANCHER_URL" \
+	  -var "rancher_token=$$RANCHER_TOKEN"
+
+bootstrap-cluster: ## Install Calico + cloud-provider-azure on each cluster's server VM (breaks the CNI/CCM/import deadlock — must run before kubeconfigs)
+	@echo "==> Bootstrapping CNI + CCM on each downstream cluster server VM..."
+	@chmod +x scripts/bootstrap-cluster.sh
+	@AZURE_RESOURCE_GROUP=$$(cd $(INFRA_DIR) && terraform output -raw resource_group_name) \
+	  ./scripts/bootstrap-cluster.sh
 
 kubeconfigs: ## Download per-cluster kubeconfigs from Rancher into ./kubeconfigs/
-	@if [ -z "$(RANCHER_URL)" ] || [ -z "$(RANCHER_TOKEN)" ]; then \
+	@# Re-source .env at recipe time — see comment on `clusters` target above.
+	@set -a; . ./.env; set +a; \
+	if [ -z "$$RANCHER_URL" ] || [ -z "$$RANCHER_TOKEN" ]; then \
 	    echo "RANCHER_URL and RANCHER_TOKEN must be set (run 'make rancher-ready' first)"; exit 1; \
-	fi
-	@echo "==> Fetching kubeconfigs from Rancher proxy..."
-	chmod +x scripts/fetch-kubeconfigs.sh
-	RANCHER_URL="$(RANCHER_URL)" RANCHER_TOKEN="$(RANCHER_TOKEN)" ./scripts/fetch-kubeconfigs.sh
+	fi; \
+	echo "==> Fetching kubeconfigs from Rancher proxy..."; \
+	chmod +x scripts/fetch-kubeconfigs.sh; \
+	RANCHER_URL="$$RANCHER_URL" RANCHER_TOKEN="$$RANCHER_TOKEN" ./scripts/fetch-kubeconfigs.sh
 
 ################################################################################
 # Azure add-ons (CCM, CSI driver, GPU operator)
@@ -132,18 +146,32 @@ check-api: ## Check connectivity to all cluster API servers (parallel)
 	@echo "All API servers are reachable."
 
 install-cc: ## Upgrade Calico OSS to Calico Cloud on all clusters
-	@chmod +x scripts/install-calico-cloud.sh
+	@# Rancher's rancher.cattle.io.namespaces webhook denies the calico-cloud
+	@# installer SA's SSA calls that touch pod-security.kubernetes.io/enforce.
+	@# Exempt the tigera-* / calico-* namespaces on each cluster before install.
+	@chmod +x scripts/patch-rancher-webhook.sh scripts/install-calico-cloud.sh
+	./scripts/patch-rancher-webhook.sh ./kubeconfigs/gateway-cluster.yaml gateway-cluster
+	./scripts/patch-rancher-webhook.sh ./kubeconfigs/inference-cluster.yaml inference-cluster
+	./scripts/patch-rancher-webhook.sh ./kubeconfigs/embedding-cluster.yaml embedding-cluster
 	./scripts/install-calico-cloud.sh ./kubeconfigs/gateway-cluster.yaml gateway-cluster
 	./scripts/install-calico-cloud.sh ./kubeconfigs/inference-cluster.yaml inference-cluster
 	./scripts/install-calico-cloud.sh ./kubeconfigs/embedding-cluster.yaml embedding-cluster
 
 check-cc: ## Verify Calico Cloud license status (parallel)
+	@# Fail loudly if any child fails. Previous version's `wait` (no args)
+	@# returned 0 regardless, then the target unconditionally printed
+	@# "License checks passed" — masking real install failures.
 	@chmod +x scripts/check-cc-license.sh
-	@./scripts/check-cc-license.sh ./kubeconfigs/gateway-cluster.yaml gateway-cluster & \
-	 ./scripts/check-cc-license.sh ./kubeconfigs/inference-cluster.yaml inference-cluster & \
-	 ./scripts/check-cc-license.sh ./kubeconfigs/embedding-cluster.yaml embedding-cluster & \
-	 wait
-	@echo "License checks passed."
+	@set -e; \
+	./scripts/check-cc-license.sh ./kubeconfigs/gateway-cluster.yaml gateway-cluster & p1=$$!; \
+	./scripts/check-cc-license.sh ./kubeconfigs/inference-cluster.yaml inference-cluster & p2=$$!; \
+	./scripts/check-cc-license.sh ./kubeconfigs/embedding-cluster.yaml embedding-cluster & p3=$$!; \
+	fail=0; \
+	wait $$p1 || fail=1; \
+	wait $$p2 || fail=1; \
+	wait $$p3 || fail=1; \
+	if [ $$fail -ne 0 ]; then echo "One or more license checks failed." >&2; exit 1; fi; \
+	echo "License checks passed."
 
 install-ce: ## Install Calico Enterprise on all clusters
 	@chmod +x scripts/install-calico-enterprise.sh
@@ -160,7 +188,18 @@ check-ce: ## Verify Calico Enterprise license status (parallel)
 	@echo "Enterprise license checks passed."
 
 mesh: ## Configure Calico cluster mesh peering across the 3 clusters
+	@# Rancher-proxied kubeconfigs use a URL like `https://rancher.../k8s/clusters/<id>`
+	@# which rejects downstream SA tokens as `system:unauthenticated`. Override the
+	@# federation server URL to point remote clusters at each cluster's private
+	@# API endpoint (reachable via VNet mesh peering), skip TLS verify (RKE2 self-
+	@# signed cert), and skip the local reachability test (our machine can't hit
+	@# the private IPs directly, only cross-cluster).
 	@chmod +x scripts/cluster-mesh.sh
+	FEDERATION_SERVER_GATEWAY_CLUSTER=https://$$(az vm show -g calico-clusters -n gateway-01 -d --query privateIps -o tsv):6443 \
+	FEDERATION_SERVER_INFERENCE_CLUSTER=https://$$(az vm show -g calico-clusters -n inference-01 -d --query privateIps -o tsv):6443 \
+	FEDERATION_SERVER_EMBEDDING_CLUSTER=https://$$(az vm show -g calico-clusters -n embedding-01 -d --query privateIps -o tsv):6443 \
+	FEDERATION_INSECURE_SKIP_TLS=true \
+	SKIP_LOCAL_TEST=true \
 	./scripts/cluster-mesh.sh --kubeconfig ./kubeconfigs/gateway-cluster.yaml ./kubeconfigs/inference-cluster.yaml ./kubeconfigs/embedding-cluster.yaml
 
 ################################################################################

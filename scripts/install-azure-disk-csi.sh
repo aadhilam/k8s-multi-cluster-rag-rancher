@@ -28,9 +28,14 @@ helm upgrade --install azuredisk-csi-driver azuredisk-csi-driver/azuredisk-csi-d
   --set node.cloudConfigSecretName=azure-cloud-provider \
   --wait --timeout 5m
 
-# Make managed-csi the cluster's default StorageClass. The driver already
-# creates a `managed-csi` StorageClass; we only need to add the default-class
-# annotation and remove it from any other class.
+# The azuredisk-csi-driver chart doesn't ship a StorageClass, so we create
+# our own `managed-csi` (StandardSSD_LRS) — matches the AKS default so the
+# RAG PVCs (which reference `managed-csi` by name) work unchanged.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+kubectl apply -f "${SCRIPT_DIR}/manifests/managed-csi.yaml"
+
+# Mark managed-csi as the default StorageClass. Clear the flag from anything
+# else that might have inherited it.
 kubectl get sc -o name | while read -r sc; do
   kubectl annotate "$sc" \
     storageclass.kubernetes.io/is-default-class- --overwrite >/dev/null
